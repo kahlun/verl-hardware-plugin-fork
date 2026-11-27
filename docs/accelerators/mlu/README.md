@@ -31,8 +31,11 @@ docs/accelerators/mlu/
 ├── quick_start.md            # Quick start
 ├── mlu_feature_support.md    # MLU support list
 ├── profiling.md              # Profiling guide
-└── requirements_mlu.txt      # Packages needed for verl training on MLU
 ```
+
+The packages needed on MLU (besides the Cambricon image) are listed in
+[`verl_hardware_plugin/accelerators/mlu/requirements.txt`](../../../verl_hardware_plugin/accelerators/mlu/requirements.txt),
+which is also the `mlu` pip extra (`pip install ".[mlu]"`).
 
 ## Getting Started
 
