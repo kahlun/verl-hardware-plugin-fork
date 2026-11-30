@@ -51,7 +51,8 @@ verl is the RL training framework. For detailed installation options, see: [verl
 
 verl-hardware-plugin provides the Cambricon hardware platform integration for verl. For detailed information, see: [verl-hardware-plugin](https://github.com/verl-project/verl-hardware-plugin).
 
-In [requirements_mlu.txt](./requirements_mlu.txt), we provide all other packages needed for MLU.
+In [requirements.txt](../../../verl_hardware_plugin/accelerators/mlu/requirements.txt), we provide all other packages needed for MLU.
+The same file is the `mlu` pip extra: `pip install ".[mlu]"` installs exactly these packages.
 
 ```bash
 # Install verl
@@ -64,6 +65,6 @@ git clone https://github.com/verl-project/verl-hardware-plugin.git
 cd verl-hardware-plugin
 pip install -e .
 # Install other packages
-pip install -r docs/accelerators/mlu/requirements_mlu.txt
+pip install -r verl_hardware_plugin/accelerators/mlu/requirements.txt   # or: pip install ".[mlu]"
 ```
 Other dependency like vLLM, Ray are already installed in cambricon images. Now you can run a verl script.
