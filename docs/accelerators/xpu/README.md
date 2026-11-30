@@ -19,6 +19,7 @@ verl_hardware_plugin/accelerators/xpu/
 ├── patches/reduce_avg_allreduce_patch.py  # xccl ReduceOp.AVG workaround
 ├── patches/ray_device_pin_patch.py        # pins each Ray worker to its assigned device (otherwise every rank lands on xpu:0)
 ├── patches/fused_logprob_patch.py         # switches verl's fused Triton log-prob kernels to the tensor-descriptor path (Triton >= 3.9)
+├── patches/fused_logprob_dispatch_patch.py # lets verl's fused log-prob dispatcher accept xpu (it lists only cuda and npu)
 ├── profilers/itt_profile_xpu.py     # ITT range markers + VtuneProfiler
 └── profilers/register_vtune.py      # claims `profiler.tool: vtune`
 ```
@@ -77,5 +78,9 @@ on B60. It applies only when all of these hold; otherwise verl's kernels run unc
   tensor-descriptor path is 13x slower, so the patch stays off);
 - every visible device has the same measured tile (today: B60 and B70; other devices keep verl's defaults until someone measures them);
 - `VERL_XPU_FUSED_LOGPROB_PATCH` is not `0`.
+
+verl's dispatcher for this backend (`_get_backend_kernels`) lists only `cuda` and `npu` and raises
+`Unsupported device type: xpu` otherwise. The patch `fused_logprob_dispatch_patch` makes `xpu` use the same kernels as
+`cuda` (it does nothing if verl already accepts `xpu`; switch it off with `VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH=0`).
 
 `VERL_XPU_FUSED_LOGPROB_TILE="BM,BN,BK,num_warps,num_stages"` overrides the tile, for example to try an unlisted device.
