@@ -3,8 +3,8 @@
 
 """Make verl's fused Triton lm_head + log-prob/entropy kernels fast on Intel XPU.
 
-Why this is needed: `verl.utils.kernel.kernels` (the `triton` fused-kernel backend) loads its
-matrix tiles with plain pointer arithmetic. Intel's Triton does not lower that style to 2D block
+Why this is needed: verl's `triton` fused-kernel backend (`verl.utils.kernel.linear_cross_entropy.triton.lce_cuda`)
+loads its matrix tiles with plain pointer arithmetic. Intel's Triton does not lower that style to 2D block
 loads, so on a B60 the stock kernel runs about 1.3-1.5 s for 4096 tokens forward + backward
 against about 0.12 s for a chunked vendor-GEMM version. The same kernel file already contains a
 second code path built on tensor descriptors (`USE_TMA`), but it is enabled only for CUDA
@@ -12,7 +12,7 @@ devices of compute capability >= 9. With Triton >= 3.9 the Intel backend compile
 descriptors to 2D block loads and reaches vendor-GEMM speed (93.7 vs 93.0 TFLOPS on B60).
 On Triton 3.8 the same path is about 13x slower than block pointers, so it must stay off there.
 
-What this patch changes in `verl.utils.kernel.kernels`, after the module is imported:
+What this patch changes in `verl.utils.kernel.linear_cross_entropy.triton.lce_cuda`, after the module is imported:
 - `SUPPORT_CUDA_TMA = True`, which turns on the tensor-descriptor path (read at call time);
 - the allocator that tensor descriptors need (`triton.set_allocator`), because the module only
   sets it at import time for CUDA;
@@ -47,11 +47,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 _applied = False
 
-# verl moved the kernels file when it split the fused log-prob code into per-backend packages
-# (verl.utils.kernel.kernels -> verl.utils.kernel.linear_cross_entropy.triton.kernels); accept either layout.
-_KERNELS_MODULE = "verl.utils.kernel.kernels"
-_KERNELS_MODULE_SPLIT = "verl.utils.kernel.linear_cross_entropy.triton.kernels"
-_KERNELS_MODULES = (_KERNELS_MODULE_SPLIT, _KERNELS_MODULE)
+_KERNELS_MODULE = "verl.utils.kernel.linear_cross_entropy.triton.lce_cuda"
 _TILED_KERNELS = (
     "efficient_entropy_kernel_general_mainloop",
     "efficient_entropy_backward_kernel_general_d_logits_split_N",
@@ -140,13 +136,13 @@ def _patch_kernels_module(mod, tile) -> None:
 
 
 class _PatchAfterImport(importlib.abc.MetaPathFinder):
-    """One-shot: run the patch right after `verl.utils.kernel.kernels` has been executed."""
+    """One-shot: run the patch right after the kernels module has been executed."""
 
     def __init__(self, tile):
         self._tile = tile
 
     def find_spec(self, fullname, path, target=None):
-        if fullname not in _KERNELS_MODULES:
+        if fullname != _KERNELS_MODULE:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is None or spec.loader is None:
@@ -188,17 +184,16 @@ def apply() -> None:
     tile = _select_tile()
     if tile is None:
         return
-    name = next((n for n in _KERNELS_MODULES if n in sys.modules), None)
-    if name is None:
+    mod = sys.modules.get(_KERNELS_MODULE)
+    if mod is None:
         sys.meta_path.insert(0, _PatchAfterImport(tile))
         _applied = True
         return
-    mod = sys.modules[name]
-    _wait_for_import(name)
+    _wait_for_import(_KERNELS_MODULE)
     if not all(hasattr(mod, k) for k in _TILED_KERNELS):
         # Another thread is still importing it (or it is an unexpected module): do not claim success, so a
         # later apply() can retry instead of leaving the stock kernels in use for good.
-        logger.warning("fused_logprob_patch: %s is not fully imported yet; patch not applied", name)
+        logger.warning("fused_logprob_patch: %s is not fully imported yet; patch not applied", _KERNELS_MODULE)
         return
     try:
         _patch_kernels_module(mod, tile)
