@@ -33,7 +33,8 @@ def _reset(monkeypatch):
     patch_mod._applied = False
     monkeypatch.delenv("VERL_XPU_FUSED_LOGPROB_PATCH", raising=False)
     monkeypatch.delenv("VERL_XPU_FUSED_LOGPROB_TILE", raising=False)
-    monkeypatch.delitem(sys.modules, patch_mod._KERNELS_MODULE, raising=False)
+    for name in patch_mod._KERNELS_MODULES:
+        monkeypatch.delitem(sys.modules, name, raising=False)
     before = list(sys.meta_path)
     try:  # the patch may replace Triton's allocator ContextVar; restore it on teardown
         import triton.runtime._allocation as _alloc
@@ -224,3 +225,21 @@ def test_failed_patch_leaves_a_retry_possible(monkeypatch):
     with mock.patch("triton.set_allocator", side_effect=RuntimeError("boom")):
         patch_mod.apply()  # must not raise
     assert patch_mod._applied is False
+
+
+def test_patches_the_module_under_verl_split_layout(monkeypatch):
+    pytest.importorskip("triton")
+    _patch_env(monkeypatch)
+    mod = _fake_kernels_module()
+    monkeypatch.setitem(sys.modules, patch_mod._KERNELS_MODULE_SPLIT, mod)
+    with mock.patch("triton.set_allocator"):
+        patch_mod.apply()
+    assert mod.SUPPORT_CUDA_TMA is True and patch_mod._applied is True
+
+
+def test_import_hook_matches_both_module_names(monkeypatch):
+    hook = patch_mod._PatchAfterImport((64, 128, 32, 16, 2))
+    monkeypatch.setattr("importlib.machinery.PathFinder.find_spec", staticmethod(lambda *a, **k: None))
+    for name in patch_mod._KERNELS_MODULES:
+        assert hook.find_spec(name, None) is None  # reached PathFinder (no spec in this fake environment)
+    assert hook.find_spec("verl.utils.kernel.something_else", None) is None

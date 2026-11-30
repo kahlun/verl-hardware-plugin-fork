@@ -47,7 +47,11 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 _applied = False
 
+# verl moved the kernels file when it split the fused log-prob code into per-backend packages
+# (verl.utils.kernel.kernels -> verl.utils.kernel.linear_cross_entropy.triton.kernels); accept either layout.
 _KERNELS_MODULE = "verl.utils.kernel.kernels"
+_KERNELS_MODULE_SPLIT = "verl.utils.kernel.linear_cross_entropy.triton.kernels"
+_KERNELS_MODULES = (_KERNELS_MODULE_SPLIT, _KERNELS_MODULE)
 _TILED_KERNELS = (
     "efficient_entropy_kernel_general_mainloop",
     "efficient_entropy_backward_kernel_general_d_logits_split_N",
@@ -142,7 +146,7 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
         self._tile = tile
 
     def find_spec(self, fullname, path, target=None):
-        if fullname != _KERNELS_MODULE:
+        if fullname not in _KERNELS_MODULES:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is None or spec.loader is None:
@@ -184,16 +188,17 @@ def apply() -> None:
     tile = _select_tile()
     if tile is None:
         return
-    mod = sys.modules.get(_KERNELS_MODULE)
-    if mod is None:
+    name = next((n for n in _KERNELS_MODULES if n in sys.modules), None)
+    if name is None:
         sys.meta_path.insert(0, _PatchAfterImport(tile))
         _applied = True
         return
-    _wait_for_import(_KERNELS_MODULE)
-    if not all(hasattr(mod, name) for name in _TILED_KERNELS):
+    mod = sys.modules[name]
+    _wait_for_import(name)
+    if not all(hasattr(mod, k) for k in _TILED_KERNELS):
         # Another thread is still importing it (or it is an unexpected module): do not claim success, so a
         # later apply() can retry instead of leaving the stock kernels in use for good.
-        logger.warning("fused_logprob_patch: %s is not fully imported yet; patch not applied", _KERNELS_MODULE)
+        logger.warning("fused_logprob_patch: %s is not fully imported yet; patch not applied", name)
         return
     try:
         _patch_kernels_module(mod, tile)
