@@ -51,6 +51,8 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 DEVICE_ENV = "VERL_XPU_NIXL_DEVICE"
 _BACKEND = "nixl"
 _CORE_MODULE = "verl.checkpoint_engine.nixl_checkpoint_engine"
+_SHARDED_BACKEND = "sharded_nixl"
+_SHARDED_MODULE = "verl.checkpoint_engine.sharded_nixl_checkpoint_engine"
 _VALID_DEVICES = ("cpu", "xpu")
 
 _registered = False
@@ -94,9 +96,11 @@ class _MissingCupy(types.ModuleType):
 
 
 class _CudaShim:
-    def __init__(self, real_cuda, synchronize):
+    def __init__(self, real_cuda, synchronize, is_available=None):
         self._real = real_cuda
         self.synchronize = synchronize
+        if is_available is not None:
+            self.is_available = is_available
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -105,9 +109,9 @@ class _CudaShim:
 class _TorchShim:
     """``torch`` as seen by verl's nixl module, with ``torch.cuda.synchronize`` redirected."""
 
-    def __init__(self, real_torch, synchronize):
+    def __init__(self, real_torch, synchronize, is_available=None):
         self._real = real_torch
-        self.cuda = _CudaShim(real_torch.cuda, synchronize)
+        self.cuda = _CudaShim(real_torch.cuda, synchronize, is_available)
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -172,8 +176,41 @@ def build_engine_class():
     return XPUNixlCheckpointEngine
 
 
+def _sharded_core_gates_sync_on_cuda(source: str) -> bool:
+    return "torch.cuda.is_available()" in source and "torch.cuda.synchronize" in source
+
+
+def build_sharded_engine_class():
+    """Import verl's sharded_nixl engine and return the XPU subclass (not registered).
+
+    Call after :func:`build_engine_class`: the sharded module imports verl's nixl module.
+    """
+    import torch
+
+    _ensure_cupy_stub()
+    core = importlib.import_module(_SHARDED_MODULE)
+
+    if _sharded_core_gates_sync_on_cuda(inspect.getsource(core)):
+        # verl waits for its async device<->pinned-host copies only behind
+        # ``if torch.cuda.is_available()``. Without CUDA the wait is skipped, so the trainer can hash
+        # and WRITE a half-copied bucket and the rollout can ACK a slot vLLM is still copying out of.
+        core.torch = _TorchShim(torch, torch.xpu.synchronize, is_available=torch.xpu.is_available)
+
+    class XPUShardedNixlCheckpointEngine(core.ShardedNixlCheckpointEngine):
+        def __init__(self, *args, device: str = "cuda", **kwargs):
+            device = resolve_device(device)
+            if device == "xpu":
+                # verl's sharded engine allocates device buffers only for "cuda" (via cupy); any other value
+                # gets pinned host buffers that it would still label DRAM. Say so instead of pretending.
+                logger.warning("sharded_nixl has no XPU-memory staging; using pinned host buffers (device='cpu')")
+                device = "cpu"
+            super().__init__(*args, device=device, **kwargs)
+
+    return XPUShardedNixlCheckpointEngine
+
+
 def register() -> bool:
-    """Register the XPU engine as ``nixl`` on an XPU-only host. Returns whether it did."""
+    """Register the XPU engines as ``nixl`` and ``sharded_nixl`` on an XPU-only host. Returns whether it did."""
     global _registered
     if _registered:
         return True
@@ -186,6 +223,16 @@ def register() -> bool:
     CheckpointEngineRegistry.register(_BACKEND)(engine_cls)
     # verl recorded the failed cupy import before this ran; the backend works now.
     CheckpointEngineRegistry._import_errors.pop("nixl_checkpoint_engine", None)
-    _registered = True
     logger.info("Registered XPU nixl checkpoint engine as %r", _BACKEND)
+
+    try:
+        sharded_cls = build_sharded_engine_class()
+    except ImportError as exc:  # older verl without sharded_nixl
+        logger.info("XPU sharded_nixl checkpoint engine not registered: %s", exc)
+    else:
+        CheckpointEngineRegistry.register(_SHARDED_BACKEND)(sharded_cls)
+        CheckpointEngineRegistry._import_errors.pop("sharded_nixl_checkpoint_engine", None)
+        logger.info("Registered XPU sharded_nixl checkpoint engine as %r", _SHARDED_BACKEND)
+
+    _registered = True
     return True

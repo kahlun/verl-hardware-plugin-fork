@@ -19,6 +19,7 @@ import torch
 from verl_hardware_plugin.accelerators.xpu.engines import xpu_nixl_checkpoint_engine as xne
 
 CORE = "verl.checkpoint_engine.nixl_checkpoint_engine"
+SHARDED = "verl.checkpoint_engine.sharded_nixl_checkpoint_engine"
 
 
 @pytest.fixture
@@ -31,10 +32,12 @@ def core(monkeypatch):
     monkeypatch.delitem(sys.modules, "cupy", raising=False)
     monkeypatch.setattr(xne.importlib.util, "find_spec", lambda name, *a: None if name == "cupy" else MagicMock())
     monkeypatch.delitem(sys.modules, CORE, raising=False)
+    monkeypatch.delitem(sys.modules, SHARDED, raising=False)
     monkeypatch.delenv(xne.DEVICE_ENV, raising=False)
     yield
     sys.modules.pop("cupy", None)
     sys.modules.pop(CORE, None)
+    sys.modules.pop(SHARDED, None)
 
 
 @pytest.fixture
@@ -163,8 +166,57 @@ def test_register_replaces_nixl_and_clears_the_import_error(core, monkeypatch):
     monkeypatch.setitem(CheckpointEngineRegistry._registry, "nixl", object)
     monkeypatch.setitem(CheckpointEngineRegistry._import_errors, "nixl_checkpoint_engine", ImportError("cupy"))
 
+    monkeypatch.setitem(CheckpointEngineRegistry._registry, "sharded_nixl", object)
+    monkeypatch.setitem(
+        CheckpointEngineRegistry._import_errors, "sharded_nixl_checkpoint_engine", ImportError("cupy")
+    )
+
     assert xne.register() is True
 
     assert CheckpointEngineRegistry.get("nixl").__name__ == "XPUNixlCheckpointEngine"
+    assert CheckpointEngineRegistry.get("sharded_nixl").__name__ == "XPUShardedNixlCheckpointEngine"
     assert "nixl_checkpoint_engine" not in CheckpointEngineRegistry._import_errors
+    assert "sharded_nixl_checkpoint_engine" not in CheckpointEngineRegistry._import_errors
     importlib.import_module(CORE)  # still importable afterwards
+
+
+@pytest.fixture
+def sharded_cls(core, monkeypatch):
+    fake_xpu = MagicMock()
+    fake_xpu.is_available.return_value = True
+    monkeypatch.setattr(torch, "xpu", fake_xpu, raising=False)
+    xne.build_engine_class()
+    return xne.build_sharded_engine_class(), fake_xpu
+
+
+@pytest.mark.parametrize("requested", [None, "cuda", "xpu", "cpu"])
+def test_sharded_buckets_are_always_host_staged(sharded_cls, requested, caplog):
+    cls, _ = sharded_cls
+    kwargs = {} if requested is None else {"device": requested}
+    with caplog.at_level("WARNING", logger=xne.logger.name):
+        engine = cls(bucket_size=4096, **kwargs)
+    assert engine.device == "cpu" and engine.mem_type == "DRAM"
+    assert ("no XPU-memory staging" in caplog.text) == (requested == "xpu")
+
+
+def test_sharded_waits_for_async_copies_on_xpu(sharded_cls):
+    """verl gates its copy waits on torch.cuda.is_available(); on XPU they must still run."""
+    _, fake_xpu = sharded_cls
+    module_torch = sys.modules[SHARDED].torch
+    assert module_torch.cuda.is_available() is True
+    module_torch.cuda.synchronize()
+    fake_xpu.synchronize.assert_called_once()
+    assert module_torch.uint8 is torch.uint8
+
+
+def test_sharded_shim_is_skipped_when_verl_no_longer_gates_on_cuda(core, monkeypatch):
+    monkeypatch.setattr(torch, "xpu", MagicMock(), raising=False)
+    monkeypatch.setattr(xne, "_sharded_core_gates_sync_on_cuda", lambda source: False)
+    xne.build_engine_class()
+    xne.build_sharded_engine_class()
+    assert sys.modules[SHARDED].torch is torch
+
+
+def test_nixl_module_keeps_real_cuda_is_available(engine_cls):
+    """Only the sharded module's availability gate is redirected; nixl's own CUDA probe is untouched."""
+    assert sys.modules[CORE].torch.cuda.is_available is torch.cuda.is_available
