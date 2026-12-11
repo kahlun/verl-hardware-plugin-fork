@@ -209,12 +209,38 @@ def test_sharded_waits_for_async_copies_on_xpu(sharded_cls):
     assert module_torch.uint8 is torch.uint8
 
 
-def test_sharded_shim_is_skipped_when_verl_no_longer_gates_on_cuda(core, monkeypatch):
+def test_sharded_cuda_is_real_when_verl_no_longer_gates_on_cuda(core, monkeypatch):
     monkeypatch.setattr(torch, "xpu", MagicMock(), raising=False)
     monkeypatch.setattr(xne, "_sharded_core_gates_sync_on_cuda", lambda source: False)
     xne.build_engine_class()
     xne.build_sharded_engine_class()
+    assert sys.modules[SHARDED].torch.cuda is torch.cuda
+
+
+def test_sharded_shim_is_skipped_when_ungated_and_pinning_kept(core, monkeypatch):
+    monkeypatch.setattr(torch, "xpu", MagicMock(), raising=False)
+    monkeypatch.setattr(xne, "_sharded_core_gates_sync_on_cuda", lambda source: False)
+    monkeypatch.setenv(xne._SHARDED_PIN_ENV, "1")
+    xne.build_engine_class()
+    xne.build_sharded_engine_class()
     assert sys.modules[SHARDED].torch is torch
+
+
+def test_sharded_host_buckets_are_unpinned_on_xpu(sharded_cls, monkeypatch):
+    """Pinned host memory on XPU is SYCL host USM, which UCX cannot RDMA-WRITE from."""
+    module_torch = sys.modules[SHARDED].torch
+    calls = []
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: calls.append(k) or "buf")
+    module_torch.zeros = module_torch._unpinned(torch.zeros)
+    module_torch.zeros(16, dtype=torch.uint8, device="cpu", pin_memory=True)
+    module_torch.zeros(16, dtype=torch.uint8, device="xpu", pin_memory=True)
+    assert calls[0]["pin_memory"] is False
+    assert calls[1]["pin_memory"] is True  # only host tensors change
+
+
+def test_sharded_real_allocation_is_unpinned(sharded_cls):
+    buf = sys.modules[SHARDED].torch.zeros(64, dtype=torch.uint8, device="cpu", pin_memory=True)
+    assert buf.device.type == "cpu" and not buf.is_pinned()
 
 
 def test_nixl_module_keeps_real_cuda_is_available(engine_cls):

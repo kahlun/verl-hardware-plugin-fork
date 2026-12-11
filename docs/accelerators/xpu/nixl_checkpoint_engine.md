@@ -32,7 +32,8 @@ verl's `sharded_nixl` (each trainer rank sends only its own shards; each rollout
 
 | verl behaviour | On an XPU-only host |
 |---|---|
-| `device="cuda"` (default) or `"xpu"` | `cpu`: pinned host staging. verl allocates device staging only through `cupy`; any other value gets host buffers. `"xpu"` logs a warning. |
+| `device="cuda"` (default) or `"xpu"` | `cpu`: host staging. verl allocates device staging only through `cupy`; any other value gets host buffers. `"xpu"` logs a warning. |
+| verl's pinned host buckets (`pin_memory=True`) | unpinned. On XPU a pinned tensor is SYCL host USM, and UCX over `rc_mlx5` aborts on the first RDMA WRITE from it (`proto_init.c:292 ... memtype_op=16`, B60 to B60 across nodes). `VERL_XPU_SHARDED_NIXL_PIN=1` keeps pinning. |
 | waits for its async device-to-host and host-to-device copies only `if torch.cuda.is_available()` | the wait runs on XPU (`torch.xpu.synchronize`). Without it the trainer can hash and WRITE a bucket that is still being copied, and a rollout worker can hand a slot back while vLLM is still copying out of it. |
 
 The topology and wire protocol are verl's, unchanged.

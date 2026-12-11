@@ -53,6 +53,7 @@ _BACKEND = "nixl"
 _CORE_MODULE = "verl.checkpoint_engine.nixl_checkpoint_engine"
 _SHARDED_BACKEND = "sharded_nixl"
 _SHARDED_MODULE = "verl.checkpoint_engine.sharded_nixl_checkpoint_engine"
+_SHARDED_PIN_ENV = "VERL_XPU_SHARDED_NIXL_PIN"
 _VALID_DEVICES = ("cpu", "xpu")
 
 _registered = False
@@ -107,11 +108,27 @@ class _CudaShim:
 
 
 class _TorchShim:
-    """``torch`` as seen by verl's nixl module, with ``torch.cuda.synchronize`` redirected."""
+    """``torch`` as seen by a verl module: ``torch.cuda.synchronize`` redirected, optionally unpinned host buffers.
 
-    def __init__(self, real_torch, synchronize, is_available=None):
+    ``synchronize=None`` keeps the real ``torch.cuda``. ``unpinned_host=True`` makes ``torch.zeros``/``torch.empty``
+    ignore ``pin_memory=True`` for host tensors.
+    """
+
+    def __init__(self, real_torch, synchronize=None, is_available=None, unpinned_host=False):
         self._real = real_torch
-        self.cuda = _CudaShim(real_torch.cuda, synchronize, is_available)
+        self.cuda = _CudaShim(real_torch.cuda, synchronize, is_available) if synchronize else real_torch.cuda
+        if unpinned_host:
+            self.zeros = self._unpinned(real_torch.zeros)
+            self.empty = self._unpinned(real_torch.empty)
+
+    @staticmethod
+    def _unpinned(alloc):
+        def allocate(*args, **kwargs):
+            if kwargs.get("pin_memory") and str(kwargs.get("device", "cpu")).startswith("cpu"):
+                kwargs["pin_memory"] = False
+            return alloc(*args, **kwargs)
+
+        return allocate
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -190,19 +207,31 @@ def build_sharded_engine_class():
     _ensure_cupy_stub()
     core = importlib.import_module(_SHARDED_MODULE)
 
-    if _sharded_core_gates_sync_on_cuda(inspect.getsource(core)):
-        # verl waits for its async device<->pinned-host copies only behind
-        # ``if torch.cuda.is_available()``. Without CUDA the wait is skipped, so the trainer can hash
-        # and WRITE a half-copied bucket and the rollout can ACK a slot vLLM is still copying out of.
-        core.torch = _TorchShim(torch, torch.xpu.synchronize, is_available=torch.xpu.is_available)
+    gated = _sharded_core_gates_sync_on_cuda(inspect.getsource(core))
+    # verl waits for its async device<->host copies only behind ``if torch.cuda.is_available()``. Without CUDA
+    # the wait is skipped, so the trainer can hash and WRITE a half-copied bucket and the rollout can ACK a slot
+    # vLLM is still copying out of. Redirect that gate to XPU while verl still has it.
+    #
+    # verl also pins its host buckets. On XPU a pinned tensor is SYCL host USM, and UCX (rc_mlx5 + ze_copy)
+    # aborts on the first RDMA WRITE from it: proto_init.c:292 "memtype_op == UCT_EP_OP_GET_ZCOPY ||
+    # UCT_EP_OP_PUT_ZCOPY" failed (seen trainer-side, B60 -> B60 across nodes, 2026-12-11). Plain pageable host
+    # memory works, so allocate the buckets unpinned. VERL_XPU_SHARDED_NIXL_PIN=1 keeps verl's pinned buffers.
+    unpinned = os.getenv(_SHARDED_PIN_ENV) != "1"
+    if gated or unpinned:
+        core.torch = _TorchShim(
+            torch,
+            torch.xpu.synchronize if gated else None,
+            is_available=torch.xpu.is_available if gated else None,
+            unpinned_host=unpinned,
+        )
 
     class XPUShardedNixlCheckpointEngine(core.ShardedNixlCheckpointEngine):
         def __init__(self, *args, device: str = "cuda", **kwargs):
             device = resolve_device(device)
             if device == "xpu":
                 # verl's sharded engine allocates device buffers only for "cuda" (via cupy); any other value
-                # gets pinned host buffers that it would still label DRAM. Say so instead of pretending.
-                logger.warning("sharded_nixl has no XPU-memory staging; using pinned host buffers (device='cpu')")
+                # gets host buffers that it would still label DRAM. Say so instead of pretending.
+                logger.warning("sharded_nixl has no XPU-memory staging; using host buffers (device='cpu')")
                 device = "cpu"
             super().__init__(*args, device=device, **kwargs)
 
