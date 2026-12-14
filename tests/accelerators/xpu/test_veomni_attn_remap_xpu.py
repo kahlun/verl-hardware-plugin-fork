@@ -1,8 +1,8 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""On XPU the VeOmni engine must turn a FlashAttention 2 request into the Hub adapter when the
-installed VeOmni registers it for xpu, into sdpa otherwise, and leave every other value alone."""
+"""On XPU the VeOmni engine must turn a FlashAttention 2 name into VeOmni's Hub FlashAttention 2
+when it can be used, and otherwise leave attn_implementation exactly as given."""
 
 import logging
 import sys
@@ -16,7 +16,8 @@ from verl_hardware_plugin.accelerators.xpu.engines import veomni_attn as mod
 
 @dataclass
 class _EngineConfig:
-    attn_implementation: str = "flash_attention_2"
+    # what verl's VeOmniEngineConfig.__post_init__ turns the default flash_attention_2 into
+    attn_implementation: str = "veomni_flash_attention_2_with_sp"
 
 
 @dataclass
@@ -41,31 +42,73 @@ def _install_fake_veomni(monkeypatch, entries):
     monkeypatch.setitem(sys.modules, "veomni.ops.registry", reg)
 
 
+def _all_met(monkeypatch, backend="veomni", registered=True, kernels=True):
+    monkeypatch.setattr(mod, "modeling_backend", lambda: backend)
+    monkeypatch.setattr(mod, "veomni_has_xpu_hub_fa2", lambda: registered)
+    monkeypatch.setattr(mod, "kernels_installed", lambda: kernels)
+
+
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
     monkeypatch.delenv(mod.ENV_SWITCH, raising=False)
 
 
 @pytest.mark.parametrize("name", sorted(mod.LOCAL_FA2_NAMES))
-def test_fa2_names_go_to_the_hub_adapter_when_available(name):
-    assert mod.resolve_xpu_attn_implementation(name, hub_fa2_registered=True, kernels_available=True) == mod.HUB_FA2
+def test_fa2_names_go_to_the_hub_adapter(monkeypatch, caplog, name):
+    _all_met(monkeypatch)
+    cfg = _EngineConfig(attn_implementation=name)
+    with caplog.at_level(logging.WARNING, logger=mod.__name__):
+        mod.remap_engine_attn_implementation(cfg)
+    assert cfg.attn_implementation == mod.HUB_FA2
+    assert f"{name!r} -> {mod.HUB_FA2!r}" in caplog.text
+    assert mod.ENV_SWITCH in caplog.text
 
 
-@pytest.mark.parametrize(("registered", "kernels"), [(False, True), (True, False), (False, False)])
-def test_fa2_falls_back_to_sdpa_without_the_hub_adapter(registered, kernels):
-    resolved = mod.resolve_xpu_attn_implementation(
-        "flash_attention_2", hub_fa2_registered=registered, kernels_available=kernels
-    )
-    assert resolved == mod.SDPA
+@pytest.mark.parametrize(
+    ("backend", "registered", "kernels", "reason"),
+    [
+        ("hf", True, True, "MODELING_BACKEND is 'hf'"),
+        ("veomni", False, True, "does not register"),
+        ("veomni", True, False, "'kernels' package is not installed"),
+    ],
+)
+def test_fa2_is_kept_with_a_reason_when_the_hub_adapter_cannot_be_used(
+    monkeypatch, caplog, backend, registered, kernels, reason
+):
+    _all_met(monkeypatch, backend=backend, registered=registered, kernels=kernels)
+    cfg = _EngineConfig()
+    with caplog.at_level(logging.WARNING, logger=mod.__name__):
+        mod.remap_engine_attn_implementation(cfg)
+    assert cfg.attn_implementation == "veomni_flash_attention_2_with_sp"
+    assert reason in caplog.text
+    assert "Keeping" in caplog.text
+
+
+def test_unmet_requirements_lists_every_reason():
+    unmet = mod.unmet_requirements(backend="hf", hub_fa2_registered=False, kernels_available=False)
+    assert len(unmet) == 3
+    assert mod.unmet_requirements(backend="veomni", hub_fa2_registered=True, kernels_available=True) == []
 
 
 @pytest.mark.parametrize(
     "name",
     ["sdpa", "eager", "veomni_flash_attention_2_hub", "flash_attention_2_hub", "flash_attention_3", "flex_attention"],
 )
-def test_other_values_are_left_alone(name):
-    for registered in (True, False):
-        assert mod.resolve_xpu_attn_implementation(name, hub_fa2_registered=registered, kernels_available=True) == name
+def test_other_values_are_left_alone_and_silent(monkeypatch, caplog, name):
+    monkeypatch.setattr(mod, "veomni_has_xpu_hub_fa2", lambda: pytest.fail("must not probe for a non-FA2 value"))
+    cfg = _EngineConfig(attn_implementation=name)
+    with caplog.at_level(logging.WARNING, logger=mod.__name__):
+        mod.remap_engine_attn_implementation(cfg)
+    assert cfg.attn_implementation == name
+    assert caplog.text == ""
+
+
+def test_env_switch_turns_the_remap_off(monkeypatch):
+    monkeypatch.setenv(mod.ENV_SWITCH, "0")
+    _all_met(monkeypatch)
+    cfg = _EngineConfig()
+    mod.remap_engine_attn_implementation(cfg)
+    assert cfg.attn_implementation == "veomni_flash_attention_2_with_sp"
 
 
 def test_registry_probe_finds_only_an_xpu_row(monkeypatch):
@@ -87,34 +130,12 @@ def test_registry_probe_is_false_without_veomni_or_with_another_api(monkeypatch)
     assert mod.veomni_has_xpu_hub_fa2() is False
 
 
-@pytest.mark.parametrize(("registered", "expected"), [(True, mod.HUB_FA2), (False, mod.SDPA)])
-def test_engine_config_is_rewritten_in_place_with_a_warning(monkeypatch, caplog, registered, expected):
-    monkeypatch.setattr(mod, "veomni_has_xpu_hub_fa2", lambda: registered)
-    monkeypatch.setattr(mod, "kernels_installed", lambda: True)
-    cfg = _EngineConfig()
-    with caplog.at_level(logging.WARNING, logger=mod.__name__):
-        mod.remap_engine_attn_implementation(cfg)
-    assert cfg.attn_implementation == expected
-    assert f"'flash_attention_2' -> '{expected}'" in caplog.text
-    assert mod.ENV_SWITCH in caplog.text
-
-
-def test_engine_config_other_value_untouched_and_silent(monkeypatch, caplog):
-    monkeypatch.setattr(mod, "veomni_has_xpu_hub_fa2", lambda: pytest.fail("must not probe for a non-FA2 value"))
-    cfg = _EngineConfig(attn_implementation="sdpa")
-    with caplog.at_level(logging.WARNING, logger=mod.__name__):
-        mod.remap_engine_attn_implementation(cfg)
-    assert cfg.attn_implementation == "sdpa"
-    assert caplog.text == ""
-
-
-def test_env_switch_turns_the_remap_off(monkeypatch):
-    monkeypatch.setenv(mod.ENV_SWITCH, "0")
-    monkeypatch.setattr(mod, "veomni_has_xpu_hub_fa2", lambda: True)
-    monkeypatch.setattr(mod, "kernels_installed", lambda: True)
-    cfg = _EngineConfig()
-    mod.remap_engine_attn_implementation(cfg)
-    assert cfg.attn_implementation == "flash_attention_2"
+def test_modeling_backend_without_veomni_reads_the_env(monkeypatch):
+    monkeypatch.setitem(sys.modules, "veomni.utils.env", None)
+    monkeypatch.delenv("MODELING_BACKEND", raising=False)
+    assert mod.modeling_backend() == "veomni"
+    monkeypatch.setenv("MODELING_BACKEND", "hf")
+    assert mod.modeling_backend() == "hf"
 
 
 def test_module_imports_neither_verl_nor_veomni():

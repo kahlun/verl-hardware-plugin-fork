@@ -1,18 +1,27 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""Pick an attention backend that works on Intel XPU for the VeOmni engine.
+"""Select VeOmni's Hub FlashAttention 2 on Intel XPU when a recipe asks for FlashAttention 2.
 
-verl's VeOmni engine config defaults to ``attn_implementation: flash_attention_2``, and recipes
-written for CUDA keep that value. In VeOmni, ``flash_attention_2`` (and ``veomni_flash_attention_2``)
-needs the local ``flash_attn`` package, which has no XPU build, so the recipe fails at model build
-on XPU. VeOmni's Hub FlashAttention 2 adapter, ``veomni_flash_attention_2_hub``, loads the
-``kernels-community/flash-attn2`` kernel instead, and VeOmni registers it for ``xpu`` from
-ByteDance-Seed/VeOmni#1461 on.
+verl's VeOmni engine config defaults to ``attn_implementation: flash_attention_2`` and rewrites it
+to ``veomni_flash_attention_2_with_sp`` (``VeOmniEngineConfig.__post_init__``). VeOmni serves
+``flash_attention_2``, ``veomni_flash_attention_2`` and ``veomni_flash_attention_2_with_sp`` from the
+local ``flash_attn`` package, which has no XPU build, so a recipe written for CUDA fails at model
+build on XPU.
 
-So on XPU, a FlashAttention 2 request becomes ``veomni_flash_attention_2_hub`` when the installed
-VeOmni registers that adapter for ``xpu`` and the ``kernels`` package is installed, and ``sdpa``
-otherwise. Any other value is left alone. Set ``VERL_XPU_VEOMNI_ATTN_REMAP=0`` to turn this off.
+``veomni_flash_attention_2_hub`` is the same VeOmni FlashAttention 2 adapter (the same
+``bind_flash_attention_forward`` wrapper: Ulysses exchange, packed ``cu_seqlens``, mask handling);
+only the kernel it calls is loaded from ``kernels-community/flash-attn2`` through the ``kernels``
+package. VeOmni registers it for ``xpu`` from ByteDance-Seed/VeOmni#1461 (``1f557cba``) on.
+
+On XPU, a FlashAttention 2 name becomes ``veomni_flash_attention_2_hub`` when all of these hold:
+
+- ``MODELING_BACKEND`` is ``veomni`` (VeOmni's default; Hub names are rejected otherwise);
+- the installed VeOmni registers ``veomni_flash_attention_2_hub`` for ``xpu``;
+- the ``kernels`` package is installed.
+
+Otherwise, and for every other value, ``attn_implementation`` is left as given and a warning says
+why. Set ``VERL_XPU_VEOMNI_ATTN_REMAP=0`` to turn this off.
 
 This module imports neither verl nor VeOmni at load time, so it can be tested without them.
 """
@@ -25,7 +34,6 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 HUB_FA2 = "veomni_flash_attention_2_hub"
-SDPA = "sdpa"
 
 # Names that select FlashAttention 2 through the local flash_attn package.
 LOCAL_FA2_NAMES = frozenset({"flash_attention_2", "veomni_flash_attention_2", "veomni_flash_attention_2_with_sp"})
@@ -55,15 +63,28 @@ def kernels_installed() -> bool:
     return importlib.util.find_spec("kernels") is not None
 
 
-def resolve_xpu_attn_implementation(
-    attn_implementation: str, *, hub_fa2_registered: bool, kernels_available: bool
-) -> str:
-    """Return the attention backend to use on XPU for a requested ``attn_implementation``."""
-    if attn_implementation not in LOCAL_FA2_NAMES:
-        return attn_implementation
-    if hub_fa2_registered and kernels_available:
-        return HUB_FA2
-    return SDPA
+def modeling_backend() -> str:
+    """VeOmni's ``MODELING_BACKEND`` (``veomni`` unless the user set it)."""
+    try:
+        from veomni.utils.env import get_env
+    except ImportError:
+        return os.getenv("MODELING_BACKEND", "veomni")
+    return get_env("MODELING_BACKEND")
+
+
+def unmet_requirements(*, backend: str, hub_fa2_registered: bool, kernels_available: bool) -> list[str]:
+    """What stops ``veomni_flash_attention_2_hub`` from being used; empty when it can be."""
+    unmet = []
+    if backend != "veomni":
+        unmet.append(f"MODELING_BACKEND is {backend!r}, and VeOmni accepts Hub attention only with 'veomni'")
+    if not hub_fa2_registered:
+        unmet.append(
+            f"the installed VeOmni does not register {HUB_FA2!r} for xpu "
+            "(needs ByteDance-Seed/VeOmni#1461, commit 1f557cba or later)"
+        )
+    if not kernels_available:
+        unmet.append("the 'kernels' package is not installed (pip install kernels)")
+    return unmet
 
 
 def remap_engine_attn_implementation(engine_config) -> None:
@@ -74,23 +95,22 @@ def remap_engine_attn_implementation(engine_config) -> None:
     if requested not in LOCAL_FA2_NAMES:
         return
 
-    hub_fa2_registered = veomni_has_xpu_hub_fa2()
-    kernels_available = kernels_installed()
-    resolved = resolve_xpu_attn_implementation(
-        requested, hub_fa2_registered=hub_fa2_registered, kernels_available=kernels_available
+    unmet = unmet_requirements(
+        backend=modeling_backend(),
+        hub_fa2_registered=veomni_has_xpu_hub_fa2(),
+        kernels_available=kernels_installed(),
     )
-
-    if resolved == HUB_FA2:
-        why = "the flash_attn package has no XPU build"
-    elif not hub_fa2_registered:
-        why = (
-            f"the flash_attn package has no XPU build, and the installed VeOmni does not register {HUB_FA2!r} "
-            "for xpu (that needs ByteDance-Seed/VeOmni#1461, commit 1f557cba or later)"
+    if unmet:
+        logger.warning(
+            f"attn_implementation={requested!r} needs the flash_attn package, which has no XPU build, and "
+            f"{HUB_FA2!r} cannot be used instead: {'; '.join(unmet)}. Keeping {requested!r}; model build will "
+            "fail unless flash_attn is importable. Fix the above, or set attn_implementation=sdpa."
         )
-    else:
-        why = f"the flash_attn package has no XPU build, and {HUB_FA2!r} needs the 'kernels' package"
+        return
+
     logger.warning(
-        f"attn_implementation={requested!r} -> {resolved!r} on XPU: {why}. "
+        f"attn_implementation={requested!r} -> {HUB_FA2!r} on XPU: same VeOmni FlashAttention 2 adapter, "
+        f"kernel from kernels-community/flash-attn2 (the flash_attn package has no XPU build). "
         f"Set {ENV_SWITCH}=0 to keep the value as given."
     )
-    engine_config.attn_implementation = resolved
+    engine_config.attn_implementation = HUB_FA2
