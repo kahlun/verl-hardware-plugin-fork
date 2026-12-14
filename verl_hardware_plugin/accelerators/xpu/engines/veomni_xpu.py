@@ -10,6 +10,10 @@ oneCCL workaround the XPU FSDP engine applies (see ``fsdp_xpu.py``): VeOmni's
 FSDP2 wrappers also default to ReduceOp.AVG, which oneCCL can abort on, so
 force SUM + manual division on every FSDP2 module after initialization.
 
+Before the model is built, a FlashAttention 2 ``attn_implementation`` (verl's default) is
+switched to one that runs on XPU, so recipes written for CUDA run unchanged (see
+``veomni_attn.py``).
+
 No core code is patched; this is ordinary subclassing.
 """
 
@@ -30,6 +34,7 @@ from verl.workers.engine.base import EngineRegistry  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead, VeOmniEngineWithValueHead  # noqa: E402
 
 from .fsdp_xpu import _force_sum_reduction_on_all_fsdp_modules  # noqa: E402
+from .veomni_attn import remap_engine_attn_implementation  # noqa: E402
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -108,6 +113,10 @@ class VeOmniXPUEngineWithLMHead(VeOmniEngineWithLMHead):
         _log_xpu_memory(f"after to({args})")
         return out
 
+    def _build_model_optimizer(self):
+        remap_engine_attn_implementation(self.engine_config)
+        return super()._build_model_optimizer()
+
     def initialize(self):
         super().initialize()
         _force_sum_reduction_on_all_fsdp_modules(self.module)
@@ -116,6 +125,10 @@ class VeOmniXPUEngineWithLMHead(VeOmniEngineWithLMHead):
 @EngineRegistry.register(model_type="value_model", backend=["veomni"], device="xpu", vendor="intel")
 class VeOmniXPUEngineWithValueHead(VeOmniEngineWithValueHead):
     """VeOmni value-model engine for Intel XPU with xccl communication backend."""
+
+    def _build_model_optimizer(self):
+        remap_engine_attn_implementation(self.engine_config)
+        return super()._build_model_optimizer()
 
     def initialize(self):
         super().initialize()
