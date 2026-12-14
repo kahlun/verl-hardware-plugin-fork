@@ -1,0 +1,267 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
+"""NIXL checkpoint engine for hosts that have an Intel XPU and no CUDA.
+
+verl's ``nixl`` engine assumes CUDA in three places: it imports ``cupy`` at module
+level, defaults its transfer buckets to ``device="cuda"``, and calls
+``torch.cuda.synchronize()`` while streaming buckets. On an XPU-only host the import
+fails, so the ``nixl`` backend is not even registered; if it were, the first
+synchronize would raise.
+
+This module registers a subclass under the same ``nixl`` name, so an existing config
+(``rollout.checkpoint_engine.backend: nixl``) works unchanged. It is registered only
+when the host has an XPU and no CUDA, so a CUDA node, including the trainer node of a
+CUDA-trainer / XPU-rollout run, keeps verl's own engine.
+
+What it changes, and nothing else:
+
+- ``device``: ``"cuda"`` (the engine default, or an explicit value in the user's
+  ``engine_kwargs``) becomes ``"cpu"``, i.e. pinned host buckets that NIXL registers
+  as DRAM. ``"xpu"`` is honoured when asked for explicitly. ``VERL_XPU_NIXL_DEVICE``
+  (``cpu`` or ``xpu``) overrides both.
+- ``cupy`` is replaced by an empty stand-in module so verl's module-level import succeeds.
+- ``torch.cuda.synchronize`` inside the verl engine module is routed to
+  ``torch.xpu.synchronize``.
+- ``build_topology`` slices the rollout agents off first. verl's version uses negative
+  offsets, which return the whole list when there is a single rollout worker.
+
+Device-memory buckets (``device="xpu"``) need a NIXL/UCX built with Level Zero support
+(``UCX --with-ze`` and ``UCX_TLS`` listing ``ze_copy``); the stock ``nixl`` wheel is
+CUDA-only. They are not the default because they are not yet stable over repeated
+weight updates.
+
+Everything here is a no-op once verl's engine is device-agnostic: ``register()``
+checks the verl source for the CUDA-only calls and skips the pieces that are no longer
+needed. See ``docs/accelerators/xpu/nixl_checkpoint_engine.md``.
+"""
+
+import importlib
+import importlib.util
+import inspect
+import logging
+import os
+import sys
+import types
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+DEVICE_ENV = "VERL_XPU_NIXL_DEVICE"
+_BACKEND = "nixl"
+_CORE_MODULE = "verl.checkpoint_engine.nixl_checkpoint_engine"
+_SHARDED_BACKEND = "sharded_nixl"
+_SHARDED_MODULE = "verl.checkpoint_engine.sharded_nixl_checkpoint_engine"
+_SHARDED_PIN_ENV = "VERL_XPU_SHARDED_NIXL_PIN"
+_VALID_DEVICES = ("cpu", "xpu")
+
+_registered = False
+
+
+def xpu_only_host() -> bool:
+    """True when torch sees an XPU and no CUDA device."""
+    import torch
+
+    xpu = getattr(torch, "xpu", None)
+    try:
+        return bool(xpu is not None and xpu.is_available()) and not torch.cuda.is_available()
+    except Exception:  # pragma: no cover - a broken runtime is not an XPU-only host
+        return False
+
+
+def resolve_device(requested: Optional[str]) -> str:
+    """Map the device a config asked for to one that works without CUDA."""
+    override = os.getenv(DEVICE_ENV)
+    if override:
+        if override not in _VALID_DEVICES:
+            raise ValueError(f"{DEVICE_ENV}={override!r} is not one of {_VALID_DEVICES}")
+        return override
+    if requested in (None, "cuda"):
+        logger.info("nixl checkpoint engine: device=%r has no CUDA here, staging buckets in host memory", requested)
+        return "cpu"
+    return requested
+
+
+class _MissingCupy(types.ModuleType):
+    """Stands in for ``cupy`` so verl's module-level import succeeds.
+
+    It behaves like an empty module: every attribute lookup raises ``AttributeError``. Raising anything
+    else breaks code that walks ``sys.modules`` and reads ``__file__`` or probes with ``hasattr``
+    (Ray workers do). The CUDA bucket path cannot be reached through the XPU engine, which maps
+    ``device="cuda"`` to ``"cpu"``; verl's own engine would fail there with a missing ``cupy.zeros``.
+    """
+
+    def __getattr__(self, name):
+        raise AttributeError(f"module 'cupy' has no attribute {name!r} (cupy is CUDA-only; this host has no CUDA)")
+
+
+class _CudaShim:
+    def __init__(self, real_cuda, synchronize, is_available=None):
+        self._real = real_cuda
+        self.synchronize = synchronize
+        if is_available is not None:
+            self.is_available = is_available
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _TorchShim:
+    """``torch`` as seen by a verl module: ``torch.cuda.synchronize`` redirected, optionally unpinned host buffers.
+
+    ``synchronize=None`` keeps the real ``torch.cuda``. ``unpinned_host=True`` makes ``torch.zeros``/``torch.empty``
+    ignore ``pin_memory=True`` for host tensors.
+    """
+
+    def __init__(self, real_torch, synchronize=None, is_available=None, unpinned_host=False):
+        self._real = real_torch
+        self.cuda = _CudaShim(real_torch.cuda, synchronize, is_available) if synchronize else real_torch.cuda
+        if unpinned_host:
+            self.zeros = self._unpinned(real_torch.zeros)
+            self.empty = self._unpinned(real_torch.empty)
+
+    @staticmethod
+    def _unpinned(alloc):
+        def allocate(*args, **kwargs):
+            if kwargs.get("pin_memory") and str(kwargs.get("device", "cpu")).startswith("cpu"):
+                kwargs["pin_memory"] = False
+            return alloc(*args, **kwargs)
+
+        return allocate
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _ensure_cupy_stub() -> None:
+    if "cupy" in sys.modules or importlib.util.find_spec("cupy") is not None:
+        return
+    sys.modules["cupy"] = _MissingCupy("cupy")
+
+
+def _core_has_cuda_only_code(source: str) -> bool:
+    return "torch.cuda.synchronize" in source
+
+
+def _fixed_build_topology(actor_wg_world_size: int, rollout_world_size: int, metadata: list[dict]):
+    rollout_metadata = metadata[len(metadata) - rollout_world_size :]
+    actor_wg_kwargs = {
+        "method": ["init_process_group"] * actor_wg_world_size,
+        "rank": [0] + [-1] * (actor_wg_world_size - 1),
+        "world_size": [rollout_world_size + 1] * actor_wg_world_size,
+        "prev_agent_metadata": [None] * actor_wg_world_size,
+        "next_agent_metadata": [rollout_metadata[0]] + [None] * (actor_wg_world_size - 1),
+    }
+    rollout_kwargs = {
+        "method": ["init_process_group"] * rollout_world_size,
+        "rank": list(range(1, rollout_world_size + 1)),
+        "world_size": [rollout_world_size + 1] * rollout_world_size,
+        "prev_agent_metadata": [metadata[0]] + rollout_metadata[:-1],
+        "next_agent_metadata": rollout_metadata[1:] + [None],
+    }
+    return actor_wg_kwargs, rollout_kwargs
+
+
+def build_engine_class():
+    """Import verl's nixl engine and return the XPU subclass (not registered)."""
+    import torch
+
+    _ensure_cupy_stub()
+    core = importlib.import_module(_CORE_MODULE)
+
+    if _core_has_cuda_only_code(inspect.getsource(core)):
+        core.torch = _TorchShim(torch, torch.xpu.synchronize)
+
+    class XPUNixlCheckpointEngine(core.NIXLCheckpointEngine):
+        def __init__(self, *args, device: str = "cuda", **kwargs):
+            device = resolve_device(device)
+            if device == "xpu":
+                os.environ.setdefault("UCX_MEMTYPE_CACHE", "n")
+                if "ze" not in os.environ.get("UCX_TLS", ""):
+                    logger.warning(
+                        "nixl device='xpu' needs UCX built with Level Zero and UCX_TLS listing ze_copy; "
+                        "UCX_TLS=%r. Without it NIXL cannot register XPU memory.",
+                        os.environ.get("UCX_TLS"),
+                    )
+            super().__init__(*args, device=device, **kwargs)
+
+        @classmethod
+        def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[dict]):
+            return _fixed_build_topology(actor_wg_world_size, rollout_world_size, metadata)
+
+    return XPUNixlCheckpointEngine
+
+
+def _sharded_core_gates_sync_on_cuda(source: str) -> bool:
+    return "torch.cuda.is_available()" in source and "torch.cuda.synchronize" in source
+
+
+def build_sharded_engine_class():
+    """Import verl's sharded_nixl engine and return the XPU subclass (not registered).
+
+    Call after :func:`build_engine_class`: the sharded module imports verl's nixl module.
+    """
+    import torch
+
+    _ensure_cupy_stub()
+    core = importlib.import_module(_SHARDED_MODULE)
+
+    gated = _sharded_core_gates_sync_on_cuda(inspect.getsource(core))
+    # verl waits for its async device<->host copies only behind ``if torch.cuda.is_available()``. Without CUDA
+    # the wait is skipped, so the trainer can hash and WRITE a half-copied bucket and the rollout can ACK a slot
+    # vLLM is still copying out of. Redirect that gate to XPU while verl still has it.
+    #
+    # verl also pins its host buckets. On XPU a pinned tensor is SYCL host USM, and UCX (rc_mlx5 + ze_copy)
+    # aborts on the first RDMA WRITE from it: proto_init.c:292 "memtype_op == UCT_EP_OP_GET_ZCOPY ||
+    # UCT_EP_OP_PUT_ZCOPY" failed (seen trainer-side, B60 -> B60 across nodes, 2026-12-11). Plain pageable host
+    # memory works, so allocate the buckets unpinned. VERL_XPU_SHARDED_NIXL_PIN=1 keeps verl's pinned buffers.
+    unpinned = os.getenv(_SHARDED_PIN_ENV) != "1"
+    if gated or unpinned:
+        core.torch = _TorchShim(
+            torch,
+            torch.xpu.synchronize if gated else None,
+            is_available=torch.xpu.is_available if gated else None,
+            unpinned_host=unpinned,
+        )
+
+    class XPUShardedNixlCheckpointEngine(core.ShardedNixlCheckpointEngine):
+        def __init__(self, *args, device: str = "cuda", **kwargs):
+            device = resolve_device(device)
+            if device == "xpu":
+                # verl's sharded engine allocates device buffers only for "cuda" (via cupy); any other value
+                # gets host buffers that it would still label DRAM. Say so instead of pretending.
+                logger.warning("sharded_nixl has no XPU-memory staging; using host buffers (device='cpu')")
+                device = "cpu"
+            super().__init__(*args, device=device, **kwargs)
+
+    return XPUShardedNixlCheckpointEngine
+
+
+def register() -> bool:
+    """Register the XPU engines as ``nixl`` and ``sharded_nixl`` on an XPU-only host. Returns whether it did."""
+    global _registered
+    if _registered:
+        return True
+    if not xpu_only_host():
+        return False
+
+    from verl.checkpoint_engine.base import CheckpointEngineRegistry
+
+    engine_cls = build_engine_class()
+    CheckpointEngineRegistry.register(_BACKEND)(engine_cls)
+    # verl recorded the failed cupy import before this ran; the backend works now.
+    CheckpointEngineRegistry._import_errors.pop("nixl_checkpoint_engine", None)
+    logger.info("Registered XPU nixl checkpoint engine as %r", _BACKEND)
+
+    try:
+        sharded_cls = build_sharded_engine_class()
+    except ImportError as exc:  # older verl without sharded_nixl
+        logger.info("XPU sharded_nixl checkpoint engine not registered: %s", exc)
+    else:
+        CheckpointEngineRegistry.register(_SHARDED_BACKEND)(sharded_cls)
+        CheckpointEngineRegistry._import_errors.pop("sharded_nixl_checkpoint_engine", None)
+        logger.info("Registered XPU sharded_nixl checkpoint engine as %r", _SHARDED_BACKEND)
+
+    _registered = True
+    return True
