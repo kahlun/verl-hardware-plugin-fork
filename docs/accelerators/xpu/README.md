@@ -89,6 +89,21 @@ chunk (16 chunks at vocab 151936: 0.73% vs 0.23% error against fp64 on B60, no m
 if verl's code changed so this can no longer be applied; `VERL_XPU_FUSED_LOGPROB_FP32_DHIDDEN=0` switches only this
 part off.
 
+## vLLM MoE weight reload (`vllm_moe_reload_patch`)
+
+vLLM's XPU fused-MoE path transposes the expert weights in place when the model loads (`XpuFusedMoe.prepack_weights`)
+and caches a kernel on `XPUExperts`. A weight update (verl's sync from the trainer to the rollout) writes the new
+weights in the checkpoint layout and does not prepack them again, so the next forward pass fails with
+`ptr_A.size(1) must match ptr_B.size(1)`, or computes with transposed weights if the sizes happen to agree. CUDA's
+default Triton MoE reads the checkpoint layout and is not affected.
+
+The patch clears the stale `xpu_fused_moe` mark when a direct reload starts, rebuilds and prepacks the kernel after
+the MoE method's post-load step (vLLM 0.35 and later), and drops a cached kernel whose weights lost the mark (vLLM
+0.34). Checked on B60 with an unquantized MoE: direct reload on vLLM 0.34, 0.35 and 0.36; layerwise reload on 0.35
+and 0.36. Switch it off with `VERL_XPU_VLLM_MOE_RELOAD_PATCH=0`.
+
+This is a workaround for a vLLM bug (PTF1-173, VLLMZ-4167). Remove the patch when vLLM prepacks again after a reload.
+
 ## Docker
 
 An Intel GPU image (verl + this plugin + vLLM) is built from `docker/xpu/` in verl-core. A system oneAPI install is
